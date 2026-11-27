@@ -362,6 +362,24 @@ async fn run_inference_sse_handler(
     }
 }
 
+fn maybe_sanitize_upstream_bidi_body(body: Bytes) -> Bytes {
+    match upstream_wire::sanitize_upstream_bidi_body(&body) {
+        upstream_wire::ClientWirePatch::Patched(patched) => {
+            if let Some(envelope) = upstream_wire::sniff_bidi_append_envelope(&patched) {
+                if let Some(start) = upstream_wire::sniff_client_run_start(&envelope.payload) {
+                    tracing::info!(
+                        request_id = %envelope.request_id,
+                        model_id = %start.model_id,
+                        "upstream: sanitized stale BYOK model parameters"
+                    );
+                }
+            }
+            Bytes::from(patched)
+        }
+        upstream_wire::ClientWirePatch::Unchanged => body,
+    }
+}
+
 struct ParsedBidiEnvelope {
     request_id: String,
     append_seqno: i64,
@@ -488,9 +506,10 @@ async fn bidi_handler(
         Some(InferenceRoute::Upstream) => {
             inference_service.mark_upstream(&request_id);
             let finished = upstream_wire::sniff_client_finish_run(&payload);
+            let upstream_body = maybe_sanitize_upstream_bidi_body(body);
             let response = proxy::forward(
                 Extension(proxy),
-                Request::from_parts(parts, Body::from(body)),
+                Request::from_parts(parts, Body::from(upstream_body)),
             )
             .await;
             if finished {
@@ -569,9 +588,10 @@ async fn bidi_handler(
             body.clone(),
             trace_outcome(trace_metadata, true, "upstream", None),
         );
+        let upstream_body = maybe_sanitize_upstream_bidi_body(body);
         return proxy::forward(
             Extension(proxy),
-            Request::from_parts(parts, Body::from(body)),
+            Request::from_parts(parts, Body::from(upstream_body)),
         )
         .await;
     }
@@ -600,9 +620,10 @@ async fn bidi_handler(
                     return Ok(response);
                 }
                 InferenceRoute::Upstream => {
+                    let upstream_body = maybe_sanitize_upstream_bidi_body(body);
                     return proxy::forward(
                         Extension(proxy),
-                        Request::from_parts(parts, Body::from(body)),
+                        Request::from_parts(parts, Body::from(upstream_body)),
                     )
                     .await;
                 }
@@ -649,9 +670,10 @@ async fn bidi_handler(
                     body.clone(),
                     trace_outcome(trace_metadata, true, "upstream", None),
                 );
+                let upstream_body = maybe_sanitize_upstream_bidi_body(body);
                 return proxy::forward(
                     Extension(proxy),
-                    Request::from_parts(parts, Body::from(body)),
+                    Request::from_parts(parts, Body::from(upstream_body)),
                 )
                 .await;
             }
@@ -724,9 +746,10 @@ async fn bidi_handler(
                 "client RunRequest prost decode failed; TLV sniffer failing open to Cursor upstream"
             );
             fail_open_upstream(&inference_service, &registry, &request_id).await;
+            let upstream_body = maybe_sanitize_upstream_bidi_body(body);
             return proxy::forward(
                 Extension(proxy),
-                Request::from_parts(parts, Body::from(body)),
+                Request::from_parts(parts, Body::from(upstream_body)),
             )
             .await;
         }
@@ -740,9 +763,10 @@ async fn bidi_handler(
             "unrecognized or non-start BidiAppend on new request_id; failing open to Cursor upstream"
         );
         fail_open_upstream(&inference_service, &registry, &request_id).await;
+        let upstream_body = maybe_sanitize_upstream_bidi_body(body);
         return proxy::forward(
             Extension(proxy),
-            Request::from_parts(parts, Body::from(body)),
+            Request::from_parts(parts, Body::from(upstream_body)),
         )
         .await;
     }

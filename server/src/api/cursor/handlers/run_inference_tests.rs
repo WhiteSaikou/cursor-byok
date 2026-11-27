@@ -686,6 +686,71 @@ fn poison_prost(mut encoded: Vec<u8>) -> Vec<u8> {
     encoded
 }
 
+async fn start_mock_upstream_bodies() -> (
+    String,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let counted = hits.clone();
+    let captured = bodies.clone();
+    let app = Router::new().fallback(any(move |request: Request<Body>| {
+        let counted = counted.clone();
+        let captured = captured.clone();
+        async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            captured.lock().unwrap().push(bytes.to_vec());
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::empty())
+                .unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, bodies, hits, server)
+}
+
+fn try_upstream_run_model(body: &[u8]) -> Option<pb::InferenceRequestedModel> {
+    let append = connect::decode_unary::<ai::BidiAppendRequest>(body)
+        .or_else(|_| ai::BidiAppendRequest::decode(body))
+        .ok()?;
+    if append.data_binary.is_empty() && append.data.is_empty() {
+        return None;
+    }
+    let payload = if append.data_binary.is_empty() {
+        hex::decode(append.data).ok()?
+    } else {
+        append.data_binary
+    };
+    let message = pb::RunInferenceClientMessage::decode(payload.as_slice()).ok()?;
+    match message.message? {
+        pb::run_inference_client_message::Message::RunRequest(run) => run.requested_model,
+        _ => None,
+    }
+}
+
+fn upstream_run_model_from_capture(bodies: &[Vec<u8>]) -> pb::InferenceRequestedModel {
+    bodies
+        .iter()
+        .rev()
+        .find_map(|body| try_upstream_run_model(body))
+        .expect("upstream BidiAppend with RunRequest")
+}
+
+fn inference_param(id: &str, value: &str) -> pb::InferenceModelParameterValue {
+    pb::InferenceModelParameterValue {
+        id: id.into(),
+        value: value.into(),
+    }
+}
+
 async fn start_mock_upstream() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
@@ -927,6 +992,121 @@ async fn local_byok_corrupted_run_request_returns_400_without_upstream_leak() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn upstream_bidi_strips_byok_grid_parameters() {
+    let (_directory, store) = temp_store().await;
+    let provider = FakeProvider::default();
+    let (upstream, bodies, hits, _server) = start_mock_upstream_bodies().await;
+    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let request_id = "upstream-sanitize-grid";
+    let body = bidi_append_bytes(
+        request_id,
+        0,
+        pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv-upstream".into(),
+                    requested_model: Some(pb::InferenceRequestedModel {
+                        model_id: "grok-4.7".into(),
+                        max_mode: true,
+                        parameters: vec![
+                            inference_param("context", "200k"),
+                            inference_param("reasoning", "high"),
+                            inference_param("fast", "true"),
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+        .encode_to_vec(),
+    );
+    append_raw(&router, body).await;
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+    let model = upstream_run_model_from_capture(&bodies.lock().unwrap());
+    assert_eq!(model.model_id, "grok-4.7");
+    assert!(model.max_mode);
+    assert!(model.parameters.is_empty());
+}
+
+#[tokio::test]
+async fn upstream_bidi_keeps_official_fast_without_context() {
+    let (_directory, store) = temp_store().await;
+    let provider = FakeProvider::default();
+    let (upstream, bodies, hits, _server) = start_mock_upstream_bodies().await;
+    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let request_id = "upstream-keep-fast";
+    append_raw(
+        &router,
+        bidi_append_bytes(
+            request_id,
+            0,
+            pb::RunInferenceClientMessage {
+                message: Some(pb::run_inference_client_message::Message::RunRequest(
+                    pb::RunInferenceRunRequest {
+                        conversation_id: "conv-fast".into(),
+                        requested_model: Some(pb::InferenceRequestedModel {
+                            model_id: "composer-2.5-fast".into(),
+                            parameters: vec![inference_param("fast", "true")],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            }
+            .encode_to_vec(),
+        ),
+    )
+    .await;
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+    let model = upstream_run_model_from_capture(&bodies.lock().unwrap());
+    assert_eq!(model.parameters.len(), 1);
+    assert_eq!(model.parameters[0].id, "fast");
+}
+
+#[tokio::test]
+async fn upstream_bidi_gzip_connect_strips_parameters() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let (_directory, store) = temp_store().await;
+    let provider = FakeProvider::default();
+    let (upstream, bodies, hits, _server) = start_mock_upstream_bodies().await;
+    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let request_id = "upstream-gzip-grid";
+    let inner = bidi_append_bytes(
+        request_id,
+        0,
+        pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv-gzip".into(),
+                    requested_model: Some(pb::InferenceRequestedModel {
+                        model_id: "gemini-4-carbon".into(),
+                        parameters: vec![inference_param("context", "800k")],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+        .encode_to_vec(),
+    );
+    let compressed = {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&inner).unwrap();
+        encoder.finish().unwrap()
+    };
+    let mut frame = Vec::with_capacity(5 + compressed.len());
+    frame.push(connect::COMPRESSION_FLAG);
+    frame.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&compressed);
+    append_raw(&router, frame).await;
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+    let model = upstream_run_model_from_capture(&bodies.lock().unwrap());
+    assert!(model.parameters.is_empty());
 }
 
 fn model_input() -> ModelConfigInput {

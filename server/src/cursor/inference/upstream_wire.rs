@@ -507,6 +507,388 @@ pub(crate) fn sniff_client_finish_run(payload: &[u8]) -> bool {
     })
 }
 
+pub(crate) enum ClientWirePatch {
+    Unchanged,
+    Patched(Vec<u8>),
+}
+
+const CLIENT_TAG_INVOKE_MODEL: u32 = 2;
+const RUN_REQUEST_TAG_SELECTED_SUBAGENT: u32 = 7;
+const RUN_REQUEST_TAG_SUBAGENT_OVERRIDE: u32 = 8;
+const RUN_REQUEST_TAG_AGENT_REQUESTED: u32 = 9;
+const RUN_REQUEST_TAG_AGENT_SELECTED: u32 = 14;
+const RUN_REQUEST_TAG_AGENT_OVERRIDE: u32 = 20;
+const OVERRIDE_TAG_MODEL: u32 = 2;
+const INVOKE_TAG_REQUEST: u32 = 2;
+const STREAM_REQUEST_TAG_REQUESTED_MODEL: u32 = 7;
+const MODEL_TAG_PARAMETERS: u32 = 3;
+const PARAM_TAG_ID: u32 = 1;
+const PARAM_TAG_VALUE: u32 = 2;
+
+const BYOK_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+struct ParsedParam<'a> {
+    raw: &'a [u8],
+    id: Option<String>,
+    value: Option<String>,
+}
+
+fn parse_parameter_tlv(raw: &[u8]) -> Option<(String, String)> {
+    let fields = scan_fields(raw).ok()?;
+    let mut id = None;
+    let mut value = None;
+    for field in fields {
+        if field.wire_type != WIRE_LEN {
+            continue;
+        }
+        match field.number {
+            PARAM_TAG_ID => {
+                id = std::str::from_utf8(field.value)
+                    .ok()
+                    .map(|text| text.to_owned());
+            }
+            PARAM_TAG_VALUE => {
+                value = std::str::from_utf8(field.value)
+                    .ok()
+                    .map(|text| text.to_owned());
+            }
+            _ => {}
+        }
+    }
+    match (id, value) {
+        (Some(id), Some(value)) => Some((id, value)),
+        _ => None,
+    }
+}
+
+fn collect_parsed_parameters<'a>(fields: &'a [WireField<'a>]) -> Vec<ParsedParam<'a>> {
+    fields
+        .iter()
+        .filter(|field| field.number == MODEL_TAG_PARAMETERS && field.wire_type == WIRE_LEN)
+        .map(|field| {
+            let parsed = parse_parameter_tlv(field.value);
+            ParsedParam {
+                raw: field.raw,
+                id: parsed.as_ref().map(|(id, _)| id.clone()),
+                value: parsed.as_ref().map(|(_, value)| value.clone()),
+            }
+        })
+        .collect()
+}
+
+fn has_context_parameter(params: &[ParsedParam<'_>]) -> bool {
+    params
+        .iter()
+        .any(|param| param.id.as_deref() == Some("context"))
+}
+
+fn should_strip_param(id: &str, value: &str, grid_present: bool) -> bool {
+    if grid_present {
+        if id == "context" {
+            return true;
+        }
+        if id == "reasoning" && BYOK_EFFORTS.contains(&value) {
+            return true;
+        }
+        return id == "fast" && (value == "true" || value == "false");
+    }
+    id == "reasoning" && value == "xhigh"
+}
+
+fn filter_parameter_raws<'a>(params: &'a [ParsedParam<'a>]) -> Option<Vec<&'a [u8]>> {
+    let grid_present = has_context_parameter(params);
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for param in params {
+        if let (Some(id), Some(value)) = (&param.id, &param.value) {
+            if should_strip_param(id, value, grid_present) {
+                changed = true;
+                continue;
+            }
+        }
+        kept.push(param.raw);
+    }
+    changed.then_some(kept)
+}
+
+fn sanitize_requested_model_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let fields = scan_fields(raw)?;
+    let params = collect_parsed_parameters(&fields);
+    let Some(kept) = filter_parameter_raws(&params) else {
+        return Ok(None);
+    };
+    let keep = kept.into_iter().collect::<std::collections::HashSet<_>>();
+    let mut out = Vec::new();
+    for field in &fields {
+        if field.number == MODEL_TAG_PARAMETERS && field.wire_type == WIRE_LEN {
+            if keep.contains(field.raw) {
+                out.extend_from_slice(field.raw);
+            }
+        } else {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn sanitize_model_override_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let fields = scan_fields(raw)?;
+    let mut out = Vec::new();
+    let mut changed = false;
+    for field in &fields {
+        if field.number == OVERRIDE_TAG_MODEL && field.wire_type == WIRE_LEN {
+            match sanitize_requested_model_bytes(field.value)? {
+                None => out.extend_from_slice(field.raw),
+                Some(patched) => {
+                    changed = true;
+                    out.extend(encode_length_delimited_field(OVERRIDE_TAG_MODEL, &patched));
+                }
+            }
+        } else {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
+fn sanitize_run_request_fields(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let fields = scan_fields(raw)?;
+    let mut out = Vec::new();
+    let mut changed = false;
+    for field in &fields {
+        let patched = match field.number {
+            RUN_REQUEST_TAG_MODEL_PRIMARY
+            | RUN_REQUEST_TAG_SELECTED_SUBAGENT
+            | RUN_REQUEST_TAG_AGENT_REQUESTED
+            | RUN_REQUEST_TAG_AGENT_SELECTED
+                if field.wire_type == WIRE_LEN =>
+            {
+                sanitize_requested_model_bytes(field.value)?
+            }
+            RUN_REQUEST_TAG_SUBAGENT_OVERRIDE | RUN_REQUEST_TAG_AGENT_OVERRIDE
+                if field.wire_type == WIRE_LEN =>
+            {
+                sanitize_model_override_bytes(field.value)?
+            }
+            _ => None,
+        };
+        if let Some(bytes) = patched {
+            changed = true;
+            out.extend(encode_length_delimited_field(field.number, &bytes));
+        } else {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
+fn sanitize_invoke_model_bytes(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let fields = scan_fields(raw)?;
+    let mut out = Vec::new();
+    let mut changed = false;
+    for field in &fields {
+        if field.number == INVOKE_TAG_REQUEST && field.wire_type == WIRE_LEN {
+            let inner = scan_fields(field.value)?;
+            let mut request_out = Vec::new();
+            let mut request_changed = false;
+            for inner_field in &inner {
+                if inner_field.number == STREAM_REQUEST_TAG_REQUESTED_MODEL
+                    && inner_field.wire_type == WIRE_LEN
+                {
+                    match sanitize_requested_model_bytes(inner_field.value)? {
+                        None => request_out.extend_from_slice(inner_field.raw),
+                        Some(patched) => {
+                            request_changed = true;
+                            request_out.extend(encode_length_delimited_field(
+                                STREAM_REQUEST_TAG_REQUESTED_MODEL,
+                                &patched,
+                            ));
+                        }
+                    }
+                } else {
+                    request_out.extend_from_slice(inner_field.raw);
+                }
+            }
+            if request_changed {
+                changed = true;
+                out.extend(encode_length_delimited_field(
+                    INVOKE_TAG_REQUEST,
+                    &request_out,
+                ));
+            } else {
+                out.extend_from_slice(field.raw);
+            }
+        } else {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
+fn sanitize_client_payload(payload: &[u8]) -> Result<Option<Vec<u8>>> {
+    let fields = scan_fields(payload)?;
+    let mut out = Vec::new();
+    let mut changed = false;
+    for field in &fields {
+        let patched = match field.number {
+            CLIENT_TAG_RUN_REQUEST if field.wire_type == WIRE_LEN => {
+                sanitize_run_request_fields(field.value)?
+            }
+            CLIENT_TAG_INVOKE_MODEL if field.wire_type == WIRE_LEN => {
+                sanitize_invoke_model_bytes(field.value)?
+            }
+            _ => None,
+        };
+        if let Some(bytes) = patched {
+            changed = true;
+            out.extend(encode_length_delimited_field(field.number, &bytes));
+        } else {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
+enum UnaryBody<'a> {
+    Framed {
+        flags: u8,
+        payload: std::borrow::Cow<'a, [u8]>,
+    },
+    Raw(std::borrow::Cow<'a, [u8]>),
+}
+
+fn decode_unary_body(body: &[u8]) -> Option<UnaryBody<'_>> {
+    use crate::cursor::protocol::connect::{decompress_payload, COMPRESSION_FLAG, END_STREAM_FLAG};
+    if body.len() >= 5 {
+        let flags = body[0];
+        let length = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        if flags & END_STREAM_FLAG == 0 && length == body.len() - 5 {
+            return match flags {
+                0 => Some(UnaryBody::Framed {
+                    flags,
+                    payload: std::borrow::Cow::Borrowed(&body[5..]),
+                }),
+                COMPRESSION_FLAG => {
+                    decompress_payload(flags, bytes::Bytes::copy_from_slice(&body[5..]))
+                        .ok()
+                        .map(|bytes| UnaryBody::Framed {
+                            flags,
+                            payload: std::borrow::Cow::Owned(bytes.to_vec()),
+                        })
+                }
+                _ => None,
+            };
+        }
+    }
+    Some(UnaryBody::Raw(std::borrow::Cow::Borrowed(body)))
+}
+
+fn rebuild_bidi_append(
+    fields: &[WireField<'_>],
+    payload_tag: u32,
+    new_payload: &[u8],
+    used_hex_data: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for field in fields {
+        if field.number == payload_tag && field.wire_type == WIRE_LEN {
+            if used_hex_data {
+                let encoded = hex::encode(new_payload);
+                out.extend(encode_length_delimited_field(
+                    BIDI_REQUEST_TAG_DATA_HEX,
+                    encoded.as_bytes(),
+                ));
+            } else {
+                out.extend(encode_length_delimited_field(
+                    BIDI_REQUEST_TAG_DATA_BINARY,
+                    new_payload,
+                ));
+            }
+        } else {
+            out.extend_from_slice(field.raw);
+        }
+    }
+    out
+}
+
+/// Strips stale BYOK `parameters[]` from upstream `BidiAppend` bodies (Fail-Open).
+pub(crate) fn sanitize_upstream_bidi_body(body: &[u8]) -> ClientWirePatch {
+    let Some(wire) = decode_unary_body(body) else {
+        return ClientWirePatch::Unchanged;
+    };
+    let (connect_flags, raw) = match &wire {
+        UnaryBody::Framed { flags, payload } => (Some(*flags), payload.as_ref()),
+        UnaryBody::Raw(payload) => (None, payload.as_ref()),
+    };
+    let fields = match scan_fields(raw) {
+        Ok(fields) => fields,
+        Err(error) => {
+            tracing::warn!(%error, "upstream sanitize: bidi scan failed; passthrough");
+            return ClientWirePatch::Unchanged;
+        }
+    };
+    let decoded_hex;
+    let (payload_tag, payload, used_hex) = if let Some(binary) = fields
+        .iter()
+        .find(|field| field.number == BIDI_REQUEST_TAG_DATA_BINARY && field.wire_type == WIRE_LEN)
+        .map(|field| field.value)
+        .filter(|value| !value.is_empty())
+    {
+        (BIDI_REQUEST_TAG_DATA_BINARY, binary, false)
+    } else if let Some(hex_str) = fields
+        .iter()
+        .find(|field| field.number == BIDI_REQUEST_TAG_DATA_HEX && field.wire_type == WIRE_LEN)
+        .and_then(|field| std::str::from_utf8(field.value).ok())
+        .filter(|value| !value.is_empty())
+    {
+        decoded_hex = match hex::decode(hex_str) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                tracing::warn!(%error, "upstream sanitize: hex payload decode failed; passthrough");
+                return ClientWirePatch::Unchanged;
+            }
+        };
+        (BIDI_REQUEST_TAG_DATA_HEX, decoded_hex.as_slice(), true)
+    } else {
+        return ClientWirePatch::Unchanged;
+    };
+    let new_payload = match sanitize_client_payload(payload) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return ClientWirePatch::Unchanged,
+        Err(error) => {
+            tracing::warn!(%error, "upstream sanitize: client payload rewrite failed; passthrough");
+            return ClientWirePatch::Unchanged;
+        }
+    };
+    let rebuilt = rebuild_bidi_append(&fields, payload_tag, &new_payload, used_hex);
+    let output = match connect_flags {
+        Some(flags) => {
+            use crate::cursor::protocol::connect::{
+                compress_payload_for_flags, encode_unary_frame,
+            };
+            match compress_payload_for_flags(flags, &rebuilt) {
+                Ok(payload) => match encode_unary_frame(flags, &payload) {
+                    Ok(frame) => frame.to_vec(),
+                    Err(error) => {
+                        tracing::warn!(%error, "upstream sanitize: connect re-encode failed; passthrough");
+                        return ClientWirePatch::Unchanged;
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "upstream sanitize: connect recompress failed; passthrough");
+                    return ClientWirePatch::Unchanged;
+                }
+            }
+        }
+        None => rebuilt,
+    };
+    if output == body {
+        ClientWirePatch::Unchanged
+    } else {
+        ClientWirePatch::Patched(output)
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn append_length_delimited_field(buf: &mut Vec<u8>, number: u32, value: &[u8]) {
     buf.extend(encode_length_delimited_field(number, value));
@@ -618,5 +1000,436 @@ mod tests {
         let payload = poison_with_wire_conflict(message.encode_to_vec());
         assert!(pb::RunInferenceClientMessage::decode(payload.as_slice()).is_err());
         assert!(sniff_client_finish_run(&payload));
+    }
+
+    fn model_param(id: &str, value: &str) -> pb::InferenceModelParameterValue {
+        pb::InferenceModelParameterValue {
+            id: id.into(),
+            value: value.into(),
+        }
+    }
+
+    fn run_request_with_model(model: pb::InferenceRequestedModel) -> Vec<u8> {
+        pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv".into(),
+                    requested_model: Some(model),
+                    ..Default::default()
+                },
+            )),
+        }
+        .encode_to_vec()
+    }
+
+    fn bidi_body_from_payload(payload: Vec<u8>) -> Vec<u8> {
+        ai::BidiAppendRequest {
+            request_id: Some(ai::BidiRequestId {
+                request_id: "req-sanitize".into(),
+            }),
+            data_binary: payload,
+            append_seqno: 0,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn connect_wrap(flags: u8, payload: &[u8]) -> Vec<u8> {
+        connect::encode_unary_frame(flags, payload)
+            .unwrap()
+            .to_vec()
+    }
+
+    fn param_ids(model: &pb::InferenceRequestedModel) -> Vec<String> {
+        model
+            .parameters
+            .iter()
+            .map(|param| param.id.clone())
+            .collect()
+    }
+
+    fn sanitized_bidi_bytes(body: &[u8]) -> Vec<u8> {
+        match sanitize_upstream_bidi_body(body) {
+            ClientWirePatch::Patched(bytes) => bytes,
+            ClientWirePatch::Unchanged => body.to_vec(),
+        }
+    }
+
+    fn bidi_inner_payload(bytes: &[u8]) -> Vec<u8> {
+        let append = ai::BidiAppendRequest::decode(bytes).unwrap();
+        if append.data_binary.is_empty() {
+            hex::decode(append.data).unwrap()
+        } else {
+            append.data_binary
+        }
+    }
+
+    fn decoded_run_model(body: &[u8]) -> pb::InferenceRequestedModel {
+        let payload = bidi_inner_payload(sanitized_bidi_bytes(body).as_slice());
+        let message = pb::RunInferenceClientMessage::decode(payload.as_slice()).unwrap();
+        match message.message.unwrap() {
+            pb::run_inference_client_message::Message::RunRequest(run) => {
+                run.requested_model.unwrap()
+            }
+            _ => panic!("expected run_request"),
+        }
+    }
+
+    #[test]
+    fn strips_byok_grid_when_context_present() {
+        let model_bytes = {
+            let mut bytes = pb::InferenceRequestedModel {
+                model_id: "grok-4.7".into(),
+                max_mode: true,
+                parameters: vec![
+                    model_param("context", "200k"),
+                    model_param("reasoning", "high"),
+                    model_param("fast", "true"),
+                ],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            append_varint_field(&mut bytes, 5, 1);
+            bytes
+        };
+        let mut run = Vec::new();
+        run.extend(encode_length_delimited_field(1, b"conv"));
+        run.extend(encode_length_delimited_field(3, &model_bytes));
+        let payload = {
+            let mut outer = Vec::new();
+            outer.extend(encode_length_delimited_field(1, &run));
+            outer
+        };
+        let body = bidi_body_from_payload(payload);
+        assert!(model_param_ids_from_body(&body).is_empty());
+        let inner = bidi_inner_payload(sanitized_bidi_bytes(&body).as_slice());
+        let client_fields = scan_fields(&inner).unwrap();
+        let run_request = client_fields
+            .iter()
+            .find(|field| field.number == 1)
+            .unwrap();
+        let run_fields = scan_fields(run_request.value).unwrap();
+        let model_field = run_fields.iter().find(|field| field.number == 3).unwrap();
+        let model_fields = scan_fields(model_field.value).unwrap();
+        assert!(model_fields.iter().any(|field| field.number == 5));
+        assert!(model_fields.iter().any(|field| field.number == 2));
+    }
+
+    fn model_param_ids_from_body(body: &[u8]) -> Vec<String> {
+        let inner = bidi_inner_payload(sanitized_bidi_bytes(body).as_slice());
+        let client_fields = scan_fields(&inner).unwrap();
+        let run_request = client_fields
+            .iter()
+            .find(|field| field.number == CLIENT_TAG_RUN_REQUEST)
+            .unwrap();
+        let run_fields = scan_fields(run_request.value).unwrap();
+        let model_field = run_fields
+            .iter()
+            .find(|field| field.number == RUN_REQUEST_TAG_MODEL_PRIMARY)
+            .unwrap();
+        scan_fields(model_field.value)
+            .unwrap()
+            .iter()
+            .filter(|field| field.number == MODEL_TAG_PARAMETERS && field.wire_type == WIRE_LEN)
+            .filter_map(|field| parse_parameter_tlv(field.value).map(|(id, _)| id))
+            .collect()
+    }
+
+    #[test]
+    fn keeps_official_fast_without_context() {
+        let body = bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "grok-4.7-high-fast".into(),
+            parameters: vec![model_param("fast", "true")],
+            ..Default::default()
+        }));
+        let sanitized = decoded_run_model(&body);
+        assert_eq!(param_ids(&sanitized), vec!["fast".to_string()]);
+    }
+
+    #[test]
+    fn keeps_official_thinking_and_effort() {
+        let body = bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "grok-4.7".into(),
+            parameters: vec![
+                model_param("thinking", "true"),
+                model_param("effort", "high"),
+                model_param("reasoning", "high"),
+            ],
+            ..Default::default()
+        }));
+        let sanitized = decoded_run_model(&body);
+        assert_eq!(
+            param_ids(&sanitized),
+            vec!["thinking", "effort", "reasoning"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn strips_isolated_xhigh() {
+        let body = bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "grok-4.7".into(),
+            parameters: vec![model_param("reasoning", "xhigh")],
+            ..Default::default()
+        }));
+        let sanitized = decoded_run_model(&body);
+        assert!(param_ids(&sanitized).is_empty());
+    }
+
+    #[test]
+    fn invoke_model_requested_model_is_sanitized() {
+        let payload = pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::InvokeModel(
+                pb::RunInferenceInvokeModel {
+                    invocation_id: "invoke".into(),
+                    request: Some(pb::InferenceStreamRequest {
+                        requested_model: Some(pb::InferenceRequestedModel {
+                            model_id: "grok-4.7".into(),
+                            parameters: vec![model_param("context", "1m")],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+        .encode_to_vec();
+        let body = bidi_body_from_payload(payload);
+        let ClientWirePatch::Patched(patched) = sanitize_upstream_bidi_body(&body) else {
+            panic!("expected patch");
+        };
+        let message =
+            pb::RunInferenceClientMessage::decode(patched_bidi_payload(&patched).as_slice())
+                .unwrap();
+        let pb::run_inference_client_message::Message::InvokeModel(invoke) =
+            message.message.unwrap()
+        else {
+            panic!("invoke");
+        };
+        assert!(param_ids(&invoke.request.unwrap().requested_model.unwrap()).is_empty());
+    }
+
+    fn patched_bidi_payload(body: &[u8]) -> Vec<u8> {
+        bidi_inner_payload(sanitized_bidi_bytes(body).as_slice())
+    }
+
+    #[test]
+    fn agent_run_request_tag9_is_sanitized() {
+        let payload = agent::AgentClientMessage {
+            message: Some(agent::agent_client_message::Message::RunRequest(
+                agent::AgentRunRequest {
+                    model_details: Some(agent::ModelDetails {
+                        max_mode: Some(true),
+                        ..Default::default()
+                    }),
+                    requested_model: Some(agent::RequestedModel {
+                        model_id: "grok-4.7".into(),
+                        parameters: vec![
+                            agent::requested_model::ModelParameterValue {
+                                id: "context".into(),
+                                value: "200k".into(),
+                            },
+                            agent::requested_model::ModelParameterValue {
+                                id: "reasoning".into(),
+                                value: "high".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+        .encode_to_vec();
+        let body = bidi_body_from_payload(payload);
+        let message =
+            agent::AgentClientMessage::decode(patched_bidi_payload(&body).as_slice()).unwrap();
+        let agent::agent_client_message::Message::RunRequest(run) = message.message.unwrap() else {
+            panic!("run");
+        };
+        assert_eq!(run.model_details.unwrap().max_mode, Some(true));
+        assert!(run.requested_model.unwrap().parameters.is_empty());
+    }
+
+    #[test]
+    fn gzip_connect_roundtrip() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let inner = bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "grok-4.7".into(),
+            parameters: vec![model_param("context", "200k")],
+            ..Default::default()
+        }));
+        let compressed = {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&inner).unwrap();
+            encoder.finish().unwrap()
+        };
+        let mut frame = Vec::with_capacity(5 + compressed.len());
+        frame.push(connect::COMPRESSION_FLAG);
+        frame.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&compressed);
+        let ClientWirePatch::Patched(patched) = sanitize_upstream_bidi_body(&frame) else {
+            panic!("expected patch");
+        };
+        assert_eq!(patched[0], connect::COMPRESSION_FLAG);
+        let decoded = connect::decode_unary::<ai::BidiAppendRequest>(&patched).unwrap();
+        let message =
+            pb::RunInferenceClientMessage::decode(decoded.data_binary.as_slice()).unwrap();
+        let pb::run_inference_client_message::Message::RunRequest(run) = message.message.unwrap()
+        else {
+            panic!("run");
+        };
+        assert!(run.requested_model.unwrap().parameters.is_empty());
+    }
+
+    #[test]
+    fn plain_connect_roundtrip() {
+        let inner = bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "gemini-4-carbon".into(),
+            parameters: vec![model_param("context", "500k")],
+            ..Default::default()
+        }));
+        let frame = connect_wrap(0, &inner);
+        let ClientWirePatch::Patched(patched) = sanitize_upstream_bidi_body(&frame) else {
+            panic!("expected patch");
+        };
+        assert_eq!(patched[0], 0);
+    }
+
+    #[test]
+    fn raw_protobuf_without_connect_header() {
+        let body = bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "grok-4.7".into(),
+            parameters: vec![model_param("context", "200k")],
+            ..Default::default()
+        }));
+        let ClientWirePatch::Patched(patched) = sanitize_upstream_bidi_body(&body) else {
+            panic!("expected patch");
+        };
+        assert!(patched.len() >= 5 || patched[0] != connect::COMPRESSION_FLAG);
+        let append = ai::BidiAppendRequest::decode(patched.as_slice()).unwrap();
+        let run = pb::RunInferenceClientMessage::decode(append.data_binary.as_slice())
+            .unwrap()
+            .message
+            .unwrap();
+        let pb::run_inference_client_message::Message::RunRequest(run) = run else {
+            panic!("run");
+        };
+        assert!(run.requested_model.unwrap().parameters.is_empty());
+    }
+
+    #[test]
+    fn fail_open_on_truncated_varint() {
+        let body = vec![0x08];
+        match sanitize_upstream_bidi_body(&body) {
+            ClientWirePatch::Unchanged => assert_eq!(body, vec![0x08]),
+            ClientWirePatch::Patched(_) => panic!("must passthrough"),
+        }
+    }
+
+    #[test]
+    fn fail_open_keeps_poisoned_run_request_if_model_unreadable() {
+        let payload =
+            poison_with_wire_conflict(run_request_with_model(pb::InferenceRequestedModel {
+                model_id: "grok-4.7".into(),
+                parameters: vec![model_param("context", "200k")],
+                ..Default::default()
+            }));
+        let body = bidi_body_from_payload(payload);
+        assert!(matches!(
+            sanitize_upstream_bidi_body(&body),
+            ClientWirePatch::Patched(_)
+        ));
+        let inner = bidi_inner_payload(sanitized_bidi_bytes(&body).as_slice());
+        assert!(pb::RunInferenceClientMessage::decode(inner.as_slice()).is_err());
+        assert!(model_param_ids_from_body(&body).is_empty());
+    }
+
+    #[test]
+    fn hex_data_tag1_path() {
+        let payload = run_request_with_model(pb::InferenceRequestedModel {
+            model_id: "grok-4.7".into(),
+            parameters: vec![model_param("context", "200k")],
+            ..Default::default()
+        });
+        let append = ai::BidiAppendRequest {
+            request_id: Some(ai::BidiRequestId {
+                request_id: "req-hex".into(),
+            }),
+            data: hex::encode(&payload),
+            append_seqno: 0,
+            ..Default::default()
+        };
+        let body = append.encode_to_vec();
+        let ClientWirePatch::Patched(patched) = sanitize_upstream_bidi_body(&body) else {
+            panic!("expected patch");
+        };
+        let decoded = ai::BidiAppendRequest::decode(patched.as_slice()).unwrap();
+        assert!(!decoded.data.is_empty());
+        assert!(decoded.data_binary.is_empty());
+        let message =
+            pb::RunInferenceClientMessage::decode(hex::decode(decoded.data).unwrap().as_slice())
+                .unwrap();
+        let pb::run_inference_client_message::Message::RunRequest(run) = message.message.unwrap()
+        else {
+            panic!("run");
+        };
+        assert!(run.requested_model.unwrap().parameters.is_empty());
+    }
+
+    #[test]
+    fn selected_subagent_models_sanitized() {
+        let body = bidi_body_from_payload(
+            pb::RunInferenceClientMessage {
+                message: Some(pb::run_inference_client_message::Message::RunRequest(
+                    pb::RunInferenceRunRequest {
+                        conversation_id: "conv".into(),
+                        requested_model: Some(pb::InferenceRequestedModel {
+                            model_id: "grok-4.7".into(),
+                            ..Default::default()
+                        }),
+                        selected_subagent_models: vec![pb::InferenceRequestedModel {
+                            model_id: "composer-2.5".into(),
+                            parameters: vec![
+                                model_param("context", "200k"),
+                                model_param("fast", "false"),
+                            ],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )),
+            }
+            .encode_to_vec(),
+        );
+        let ClientWirePatch::Patched(patched) = sanitize_upstream_bidi_body(&body) else {
+            panic!("expected patch");
+        };
+        let message =
+            pb::RunInferenceClientMessage::decode(patched_bidi_payload(&patched).as_slice())
+                .unwrap();
+        let pb::run_inference_client_message::Message::RunRequest(run) = message.message.unwrap()
+        else {
+            panic!("run");
+        };
+        assert!(run.selected_subagent_models[0].parameters.is_empty());
+    }
+
+    #[test]
+    fn local_context_values_table() {
+        for value in ["200k", "356k", "500k", "800k", "1m"] {
+            let body =
+                bidi_body_from_payload(run_request_with_model(pb::InferenceRequestedModel {
+                    model_id: "grok-4.7".into(),
+                    parameters: vec![model_param("context", value)],
+                    ..Default::default()
+                }));
+            let sanitized = decoded_run_model(&body);
+            assert!(param_ids(&sanitized).is_empty());
+        }
     }
 }

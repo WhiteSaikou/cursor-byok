@@ -1,8 +1,6 @@
 //! Rewrites upstream RunInferenceSSE Connect frames for BYOK subagent injection.
 
-use bytes::{BufMut, Bytes, BytesMut};
-use flate2::{write::GzEncoder, Compression};
-use std::io::Write;
+use bytes::Bytes;
 use tracing::{info, warn};
 
 use super::upstream_wire::{
@@ -72,9 +70,9 @@ impl UpstreamRewrite {
                         config_fingerprint = %patched.fingerprint,
                         "upstream_sse: patched RunReady with BYOK subagent models"
                     );
-                    match compress_if_needed(flags, &patched.body) {
+                    match compress_frame_payload(flags, &patched.body) {
                         Ok(body) => {
-                            out.push(encode_connect_frame(flags, body));
+                            out.push(connect::encode_unary_frame(flags, &body)?);
                             self.ready_rewritten = true;
                         }
                         Err(error) => {
@@ -154,25 +152,8 @@ pub fn prepare_upstream_headers(headers: &mut axum::http::HeaderMap) {
     );
 }
 
-fn encode_connect_frame(flags: u8, payload: Bytes) -> Bytes {
-    let mut output = BytesMut::with_capacity(5 + payload.len());
-    output.put_u8(flags);
-    output.put_u32(payload.len() as u32);
-    output.extend_from_slice(&payload);
-    output.freeze()
-}
-
-fn compress_if_needed(flags: u8, body: &[u8]) -> Result<Bytes> {
-    if flags & connect::COMPRESSION_FLAG == 0 {
-        return Ok(Bytes::copy_from_slice(body));
-    }
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(body)
-        .map_err(|error| crate::Error::Protocol(format!("gzip compress failed: {error}")))?;
-    Ok(Bytes::from(encoder.finish().map_err(|error| {
-        crate::Error::Protocol(format!("gzip compress finish failed: {error}"))
-    })?))
+fn compress_frame_payload(flags: u8, body: &[u8]) -> Result<Bytes> {
+    connect::compress_payload_for_flags(flags, body)
 }
 
 #[cfg(test)]

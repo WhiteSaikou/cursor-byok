@@ -185,6 +185,35 @@ pub fn decompress_payload(flags: u8, payload: Bytes) -> Result<Bytes> {
     Ok(Bytes::from(decoded))
 }
 
+pub fn encode_unary_frame(flags: u8, payload: &[u8]) -> Result<Bytes> {
+    let mut output = BytesMut::with_capacity(5 + payload.len());
+    output.put_u8(flags);
+    output.put_u32(payload.len() as u32);
+    output.extend_from_slice(payload);
+    Ok(output.freeze())
+}
+
+pub fn compress_payload_for_flags(flags: u8, payload: &[u8]) -> Result<Bytes> {
+    if flags & COMPRESSION_FLAG == 0 {
+        Ok(Bytes::copy_from_slice(payload))
+    } else {
+        compress_payload(payload)
+    }
+}
+
+pub fn compress_payload(payload: &[u8]) -> Result<Bytes> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(payload)
+        .map_err(|error| Error::Protocol(format!("gzip compress failed: {error}")))?;
+    Ok(Bytes::from(encoder.finish().map_err(|error| {
+        Error::Protocol(format!("gzip compress finish failed: {error}"))
+    })?))
+}
+
 #[cfg(test)]
 mod streaming_tests {
     use super::*;

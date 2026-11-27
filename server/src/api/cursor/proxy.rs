@@ -104,13 +104,18 @@ async fn forward_request(
     let mut headers = parts.headers;
     headers.remove(UPSTREAM_URL_HEADER);
     headers.remove(header::HOST);
+    headers.remove(header::CONTENT_LENGTH);
     remove_hop_by_hop_headers(&mut headers);
+
+    let body = to_bytes(body, usize::MAX)
+        .await
+        .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
 
     let client = proxy.client().await?;
     let upstream = client
         .request(parts.method.clone(), url)
         .headers(headers)
-        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        .body(body)
         .send()
         .await;
 
@@ -158,6 +163,7 @@ pub async fn forward_buffered(
     let mut headers = parts.headers;
     headers.remove(UPSTREAM_URL_HEADER);
     headers.remove(header::HOST);
+    headers.remove(header::CONTENT_LENGTH);
     remove_hop_by_hop_headers(&mut headers);
     headers.insert(
         "connect-accept-encoding",
@@ -235,4 +241,74 @@ fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
         headers.remove(name);
     }
     headers.remove("keep-alive");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::any, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    #[tokio::test]
+    async fn stale_content_length_is_recomputed_for_shortened_body() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(Mutex::new(Vec::<(Option<usize>, usize)>::new()));
+        let counted = hits.clone();
+        let stored = captured.clone();
+        let app = Router::new().fallback(any(move |request: Request<Body>| {
+            let counted = counted.clone();
+            let stored = stored.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let content_length = request
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<usize>().ok());
+                let bytes = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+                stored.lock().unwrap().push((content_length, bytes.len()));
+                let matched = content_length == Some(bytes.len());
+                Response::builder()
+                    .status(if matched {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    })
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let store = crate::store::Store::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let proxy = CursorProxy::with_upstream(crate::network::NetworkClients::new(store), url);
+        let shortened = vec![b'x'; 12];
+        let stale_len = 48;
+        let response = forward(
+            Extension(proxy),
+            Request::post("/aiserver.v1.BidiService/BidiAppend")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .header(header::CONTENT_LENGTH, stale_len.to_string())
+                .body(Body::from(shortened))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        let (content_length, body_len) = captured.lock().unwrap()[0];
+        assert_eq!(
+            content_length,
+            Some(body_len),
+            "reqwest must send Content-Length matching the forwarded body, not the stale client header {stale_len}"
+        );
+        assert_eq!(body_len, 12);
+    }
 }
