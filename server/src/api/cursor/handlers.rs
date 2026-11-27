@@ -28,8 +28,11 @@ use crate::{
             proto::{agent::v1 as agent, aiserver::v1 as ai, inference},
         },
         services::{
-            account, analytics, commit_message, compatibility, entitlement::FreeEntitlementCache,
-            knowledge, model_catalog, official_catalog::OfficialCatalog, server_config, tab,
+            account, analytics, commit_message, compatibility,
+            entitlement::FreeEntitlementCache,
+            knowledge, model_catalog,
+            official_catalog::{self, OfficialCatalog},
+            server_config, tab,
         },
         transport::{TransportParent, TransportRegistry},
     },
@@ -39,20 +42,21 @@ use crate::{
 pub fn router(
     registry: TransportRegistry,
     clients: crate::network::NetworkClients,
+    official_catalog: OfficialCatalog,
 ) -> Result<Router> {
     let proxy = CursorProxy::cursor(clients);
     let knowledge = knowledge::KnowledgeService::managed()?;
-    Ok(router_with_proxy(registry, proxy, knowledge).0)
+    Ok(router_with_proxy(registry, proxy, knowledge, official_catalog).0)
 }
 
 fn router_with_proxy(
     registry: TransportRegistry,
     proxy: CursorProxy,
     knowledge_service: knowledge::KnowledgeService,
+    official_catalog: OfficialCatalog,
 ) -> (Router, Arc<InferenceService>) {
     let web_cache = registry.web_cache().router();
     let free_entitlements = FreeEntitlementCache::default();
-    let official_catalog = OfficialCatalog::new();
     let inference_service =
         InferenceService::new(registry.clone(), official_catalog.clone(), proxy.clone());
     let router = Router::new()
@@ -293,18 +297,38 @@ async fn run_inference_sse_handler(
     match inference_service.wait_route(&request_id).await {
         InferenceRoute::Upstream => {
             let models = registry.store().models().await.unwrap_or_default();
-            let reserved = inference_service
-                .catalog()
-                .slug_set(OfficialCatalog::token_key(&parts.headers));
-            let byok = crate::cursor::tools::subagent_models::byok_policies(&models, &reserved);
+            let byok_hashes = models
+                .iter()
+                .map(|model| model.model_hash.clone())
+                .collect::<std::collections::HashSet<_>>();
             let token = OfficialCatalog::token_key(&parts.headers);
+            let reserved = inference_service.catalog().slug_set(token, &byok_hashes);
+            let byok = crate::cursor::tools::subagent_models::byok_policies(&models, &reserved);
+            inference_service
+                .catalog()
+                .capture_last_auth(&parts.headers, None);
+            let upstream_headers = parts.headers.clone();
             let mut request = Request::from_parts(parts, Body::from(body));
             prepare_upstream_headers(request.headers_mut());
             let upstream = proxy::forward(Extension(proxy.clone()), request).await?;
             let status = upstream.status();
+            maybe_probe_upstream_http_failure(
+                inference_service.catalog(),
+                &proxy,
+                &upstream_headers,
+                &byok_hashes,
+                status,
+                true,
+            );
             let headers = upstream.headers().clone();
-            let mut rewrite =
-                UpstreamRewrite::new(byok, inference_service.catalog().clone(), token);
+            let mut rewrite = UpstreamRewrite::new(
+                byok,
+                inference_service.catalog().clone(),
+                token,
+                upstream_headers,
+                Some(proxy.clone()),
+                byok_hashes,
+            );
             let stream = async_stream::stream! {
                 let mut upstream = upstream.into_body().into_data_stream();
                 while let Some(chunk) = upstream.next().await {
@@ -507,15 +531,37 @@ async fn bidi_handler(
             inference_service.mark_upstream(&request_id);
             let finished = upstream_wire::sniff_client_finish_run(&payload);
             let upstream_body = maybe_sanitize_upstream_bidi_body(body);
+            let upstream_headers = parts.headers.clone();
+            inference_service
+                .catalog()
+                .capture_last_auth(&upstream_headers, None);
+            let byok_hashes = registry
+                .store()
+                .models()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|model| model.model_hash)
+                .collect::<std::collections::HashSet<_>>();
             let response = proxy::forward(
-                Extension(proxy),
+                Extension(proxy.clone()),
                 Request::from_parts(parts, Body::from(upstream_body)),
             )
-            .await;
+            .await?;
+            if !response.status().is_success() {
+                maybe_probe_upstream_http_failure(
+                    inference_service.catalog(),
+                    &proxy,
+                    &upstream_headers,
+                    &byok_hashes,
+                    response.status(),
+                    true,
+                );
+            }
             if finished {
                 inference_service.finish(&request_id);
             }
-            return response;
+            return Ok(response);
         }
         None => {}
     }
@@ -805,6 +851,23 @@ fn trace_outcome(
         }
     }
     metadata
+}
+
+fn maybe_probe_upstream_http_failure(
+    catalog: &OfficialCatalog,
+    proxy: &CursorProxy,
+    headers: &HeaderMap,
+    byok_hashes: &std::collections::HashSet<String>,
+    status: StatusCode,
+    body_empty: bool,
+) {
+    if status.is_success() || status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
+    {
+        return;
+    }
+    if official_catalog::is_unknown_model_http_status(status, !body_empty) {
+        catalog.schedule_probe(proxy, headers, byok_hashes.clone());
+    }
 }
 
 #[cfg(test)]

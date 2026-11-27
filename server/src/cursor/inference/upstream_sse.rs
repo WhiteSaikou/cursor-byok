@@ -7,10 +7,15 @@ use super::upstream_wire::{
     contains_run_ready_field, patch_run_inference_server_message, ServerPatch,
 };
 
+use std::collections::HashSet;
+
+use axum::http::HeaderMap;
+
 use crate::{
+    api::cursor::proxy::CursorProxy,
     cursor::{
         protocol::{connect, proto::inference as pb},
-        services::official_catalog::{OfficialCatalog, TokenKey},
+        services::official_catalog::{self, is_unknown_model_error, OfficialCatalog, TokenKey},
     },
     Result,
 };
@@ -20,6 +25,9 @@ pub struct UpstreamRewrite {
     byok: Vec<pb::RunInferenceSubagentModelPolicy>,
     catalog: OfficialCatalog,
     token: TokenKey,
+    headers: HeaderMap,
+    proxy: Option<CursorProxy>,
+    byok_hashes: HashSet<String>,
     ready_rewritten: bool,
 }
 
@@ -28,12 +36,18 @@ impl UpstreamRewrite {
         byok: Vec<pb::RunInferenceSubagentModelPolicy>,
         catalog: OfficialCatalog,
         token: TokenKey,
+        headers: HeaderMap,
+        proxy: Option<CursorProxy>,
+        byok_hashes: HashSet<String>,
     ) -> Self {
         Self {
             decoder: connect::FrameDecoder::new(),
             byok,
             catalog,
             token,
+            headers,
+            proxy,
+            byok_hashes,
             ready_rewritten: false,
         }
     }
@@ -42,6 +56,13 @@ impl UpstreamRewrite {
         let mut out = Vec::new();
         for (flags, payload, envelope) in self.decoder.push(chunk)? {
             if flags & connect::END_STREAM_FLAG != 0 {
+                maybe_schedule_unknown_model_probe(
+                    &self.catalog,
+                    self.proxy.as_ref(),
+                    &self.headers,
+                    &self.byok_hashes,
+                    &payload,
+                );
                 out.push(envelope);
                 continue;
             }
@@ -141,6 +162,25 @@ fn is_hash6_suffix_of(slug: &str, hash: &str) -> bool {
             .is_some_and(|(_, suffix)| suffix == &hash[..hash.len().min(6)])
 }
 
+fn maybe_schedule_unknown_model_probe(
+    catalog: &OfficialCatalog,
+    proxy: Option<&CursorProxy>,
+    headers: &HeaderMap,
+    byok_hashes: &HashSet<String>,
+    payload: &[u8],
+) {
+    let Some((code, message)) = official_catalog::parse_connect_end_stream_error(payload) else {
+        return;
+    };
+    if !is_unknown_model_error(Some(&code), &message) {
+        return;
+    }
+    let Some(proxy) = proxy else {
+        return;
+    };
+    catalog.schedule_probe(proxy, headers, byok_hashes.clone());
+}
+
 pub fn prepare_upstream_headers(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         "connect-accept-encoding",
@@ -159,6 +199,15 @@ fn compress_frame_payload(flags: u8, body: &[u8]) -> Result<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderMap;
+
+    fn open_rewrite(
+        byok: Vec<pb::RunInferenceSubagentModelPolicy>,
+        catalog: OfficialCatalog,
+        token: TokenKey,
+    ) -> UpstreamRewrite {
+        UpstreamRewrite::new(byok, catalog, token, HeaderMap::new(), None, HashSet::new())
+    }
     use crate::cursor::inference::upstream_wire::{
         append_length_delimited_field, byok_digest, decode_varint, encode_length_delimited_field,
         encode_varint, salt_config_fingerprint, scan_fields, PROMPT_METADATA_TAG_SUBAGENT_CONFIG,
@@ -393,7 +442,7 @@ mod tests {
             ..Default::default()
         }];
         let catalog = OfficialCatalog::new();
-        let mut rewrite = UpstreamRewrite::new(byok, catalog, [0u8; 32]);
+        let mut rewrite = open_rewrite(byok, catalog, [0u8; 32]);
         let first = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(slugs_from_frame(&first[0]), vec!["official", "byok-slug"]);
@@ -411,7 +460,7 @@ mod tests {
             valid: true,
             ..Default::default()
         }];
-        let mut rewrite = UpstreamRewrite::new(byok, OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32]);
         let out = rewrite.ingest(frame).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -438,7 +487,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut rewrite = UpstreamRewrite::new(byok, OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32]);
         let out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1, "expected patch instead of silent passthrough");
         assert_ne!(out[0], frame, "frame must be rewritten");
@@ -473,7 +522,7 @@ mod tests {
             valid: true,
             ..Default::default()
         }];
-        let mut rewrite = UpstreamRewrite::new(byok, OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32]);
         let out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -500,7 +549,7 @@ mod tests {
         let digest = byok_digest(&byok);
         assert_eq!(salted, format!("abc+byok:{digest}").into_bytes());
 
-        let mut rewrite = UpstreamRewrite::new(
+        let mut rewrite = open_rewrite(
             vec![
                 pb::RunInferenceSubagentModelPolicy {
                     slug: "byok-a".into(),
@@ -536,7 +585,7 @@ mod tests {
         let unchanged = salt_config_fingerprint(Some(b"abc"), &[]).unwrap();
         assert_eq!(unchanged, b"abc");
         let frame = connect::encode_message(&ready_message()).unwrap();
-        let mut rewrite = UpstreamRewrite::new(vec![], OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = open_rewrite(vec![], OfficialCatalog::new(), [0u8; 32]);
         let out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0], frame);
@@ -598,7 +647,7 @@ mod tests {
             run_ready.config_fingerprint.clear();
         }
         let frame = connect::encode_message(&ready).unwrap();
-        let mut rewrite = UpstreamRewrite::new(byok, OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32]);
         let out = rewrite.ingest(frame).unwrap();
         assert_eq!(
             fingerprint_from_frame(&out[0]),
@@ -617,7 +666,7 @@ mod tests {
             }
         }
         let frame = connect::encode_message(&ready).unwrap();
-        let mut rewrite = UpstreamRewrite::new(
+        let mut rewrite = open_rewrite(
             vec![pb::RunInferenceSubagentModelPolicy {
                 slug: "byok-force".into(),
                 advertised: true,
@@ -730,9 +779,13 @@ mod tests {
         token: TokenKey,
         models: &[ModelConfig],
     ) -> Bytes {
-        let reserved = catalog.slug_set(token);
+        let byok_hashes = models
+            .iter()
+            .map(|model| model.model_hash.clone())
+            .collect::<HashSet<_>>();
+        let reserved = catalog.slug_set(token, &byok_hashes);
         let byok = byok_policies(models, &reserved);
-        let mut rewrite = UpstreamRewrite::new(byok, catalog.clone(), token);
+        let mut rewrite = open_rewrite(byok, catalog.clone(), token);
         let mut out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1);
         out.remove(0)
@@ -758,8 +811,12 @@ mod tests {
             fingerprint_from_frame(&second)
         );
 
+        let byok_hashes = models
+            .iter()
+            .map(|model| model.model_hash.clone())
+            .collect::<HashSet<_>>();
         let harvested = catalog
-            .get(token)
+            .get(token, &byok_hashes)
             .into_iter()
             .map(|slug| slug.slug)
             .collect::<HashSet<_>>();
@@ -850,12 +907,51 @@ mod tests {
             valid: true,
             ..Default::default()
         }];
-        let mut rewrite = UpstreamRewrite::new(byok, OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32]);
         let out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0], frame,
             "patch failure must forward original envelope"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_model_end_stream_schedules_probe_without_mutating_frame() {
+        use crate::network::NetworkClients;
+        use crate::store::Store;
+
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let catalog = OfficialCatalog::new();
+        let proxy = CursorProxy::cursor(NetworkClients::new(store));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer upstream-probe"),
+        );
+        let frame = connect::encode_error_end_stream(&connect::ConnectStreamError {
+            code: connect::ConnectCode::NotFound,
+            message: "AI Model Not Found Model name is not valid: \"missing\"".into(),
+            details: Vec::new(),
+        })
+        .unwrap();
+        let mut rewrite = UpstreamRewrite::new(
+            vec![],
+            catalog.clone(),
+            [4u8; 32],
+            headers,
+            Some(proxy),
+            HashSet::new(),
+        );
+        let out = rewrite.ingest(frame.clone()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], frame);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            catalog
+                .probe_fetch_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 }

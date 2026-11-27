@@ -499,7 +499,11 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
                 break;
             }
             Some(Message::ResolveSubagentModels(resolve)) => {
-                let official = catalog.get(token);
+                let byok_hashes = models
+                    .iter()
+                    .map(|model| model.model_hash.clone())
+                    .collect::<std::collections::HashSet<_>>();
+                let official = catalog.get(token, &byok_hashes);
                 let resolved = resolve_subagent_models(resolve, &models, &official);
                 emit(
                     &output,
@@ -1044,6 +1048,7 @@ mod tests {
     };
     use axum::http::HeaderMap;
     use futures_util::stream;
+    use std::collections::HashSet;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
@@ -1502,7 +1507,7 @@ mod tests {
                 legacy_aliases: vec![],
             }],
         );
-        assert!(polluted.is_official_slug(token, &hash6));
+        assert!(polluted.is_official_slug(token, &hash6, &HashSet::new()));
         let proxy = CursorProxy::cursor(NetworkClients::new(registry.store().clone()));
         let polluted_service = InferenceService::new(registry, polluted, proxy);
         let polluted_route = polluted_service

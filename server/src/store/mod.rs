@@ -9,6 +9,7 @@ mod llm_calls;
 mod messages;
 mod migrations;
 mod models;
+mod official_catalog;
 mod overview;
 mod runs;
 mod settings;

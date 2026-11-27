@@ -71,6 +71,8 @@ impl App {
             plugins.clone(),
             crate::config::managed_data_dir()?.join("rules"),
         );
+        let official_catalog =
+            crate::cursor::services::official_catalog::OfficialCatalog::load(store.clone()).await?;
         let control = control::ControlService::new(
             store.clone(),
             provider,
@@ -78,9 +80,10 @@ impl App {
             plugins,
             clients.clone(),
             config.app_version.clone(),
+            official_catalog.clone(),
         )?;
         let harness = control.cursor_harness().clone();
-        let mut router = api::router(registry.clone(), clients)?.merge(byok);
+        let mut router = api::router(registry.clone(), clients, official_catalog)?.merge(byok);
         router = match &config.console {
             Some(ConsoleSource::Directory(directory)) => {
                 router.merge(control::web_router(control.clone(), directory))

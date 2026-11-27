@@ -278,6 +278,12 @@ pub async fn available_models(
         .iter()
         .map(|model| model.model_hash.clone())
         .collect::<std::collections::HashSet<_>>();
+    let (parts, body) = request.into_parts();
+    let request_body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    catalog.capture_last_auth(&parts.headers, Some(request_body.clone()));
+    let request = Request::from_parts(parts, axum::body::Body::from(request_body));
     match proxy::forward_buffered(&proxy, request).await {
         Ok(upstream) => {
             if upstream.status.is_success() {
@@ -286,7 +292,12 @@ pub async fn available_models(
                         &payload,
                         &byok_hashes,
                     ) {
-                        catalog.remember_available_models(token, slugs);
+                        catalog.remember_available_models(
+                            token,
+                            slugs,
+                            super::official_catalog::LayerOrigin::AvailableModelsClient,
+                            &byok_hashes,
+                        );
                     }
                 }
             }

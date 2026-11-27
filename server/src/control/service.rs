@@ -18,6 +18,8 @@ use super::ads::{
 };
 
 use crate::{
+    api::cursor::proxy::CursorProxy,
+    cursor::services::official_catalog::OfficialCatalog,
     local_app::CursorHarness,
     model::{
         ContentPart, CursorRunTraceArtifact, CursorRunTraceSummary, LlmCallRequest,
@@ -44,6 +46,7 @@ pub struct ControlService {
     clients: crate::network::NetworkClients,
     app_version: String,
     model_tests: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
+    catalog: OfficialCatalog,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,6 +158,7 @@ impl ControlService {
         plugins: PluginRegistry,
         clients: crate::network::NetworkClients,
         app_version: String,
+        catalog: OfficialCatalog,
     ) -> Result<Self> {
         Ok(Self {
             cursor_harness: CursorHarness::new(store.clone())?,
@@ -165,7 +169,30 @@ impl ControlService {
             clients,
             app_version,
             model_tests: Arc::new(Mutex::new(BTreeMap::new())),
+            catalog,
         })
+    }
+
+    async fn catalog_model_identities(&self) -> std::collections::HashSet<String> {
+        let mut identities = self
+            .store
+            .models()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|model| model.model_hash)
+            .collect::<std::collections::HashSet<_>>();
+        let plugin_models = self.plugins.configured_models().await;
+        identities.extend(plugin_models.into_iter().map(|model| model.id));
+        identities
+    }
+
+    async fn notify_catalog_models_changed(&self) {
+        let identities = self.catalog_model_identities().await;
+        let byok_hashes = identities.clone();
+        let proxy = CursorProxy::cursor(self.clients.clone());
+        self.catalog
+            .on_local_models_changed(&proxy, byok_hashes, identities);
     }
 
     pub fn cursor_harness(&self) -> &CursorHarness {
@@ -263,7 +290,9 @@ impl ControlService {
     }
 
     pub async fn plugin_sync_models(&self, plugin_id: &str, provider_id: &str) -> Result<usize> {
-        self.plugins.sync_models(plugin_id, provider_id).await
+        let count = self.plugins.sync_models(plugin_id, provider_id).await?;
+        self.notify_catalog_models_changed().await;
+        Ok(count)
     }
 
     pub async fn plugin_set_model_enabled(
@@ -275,7 +304,9 @@ impl ControlService {
     ) -> Result<()> {
         self.plugins
             .set_model_enabled(plugin_id, provider_id, model_id, enabled)
-            .await
+            .await?;
+        self.notify_catalog_models_changed().await;
+        Ok(())
     }
 
     pub async fn remove_plugin_configuration(&self, plugin_id: &str) -> Result<()> {
@@ -374,15 +405,21 @@ impl ControlService {
     }
 
     pub async fn create_models(&self, models: &[ModelConfigInput]) -> Result<Vec<ModelConfig>> {
-        self.store.create_models(models).await
+        let saved = self.store.create_models(models).await?;
+        self.notify_catalog_models_changed().await;
+        Ok(saved)
     }
 
     pub async fn reorder_models(&self, model_hashes: &[String]) -> Result<Vec<ModelConfig>> {
-        self.store.reorder_models(model_hashes).await
+        let saved = self.store.reorder_models(model_hashes).await?;
+        self.notify_catalog_models_changed().await;
+        Ok(saved)
     }
 
     pub async fn delete_model(&self, model_hash: &str) -> Result<()> {
-        self.store.delete_model(model_hash).await
+        self.store.delete_model(model_hash).await?;
+        self.notify_catalog_models_changed().await;
+        Ok(())
     }
 
     pub async fn update_model(
@@ -390,7 +427,9 @@ impl ControlService {
         model_hash: &str,
         input: &ModelConfigInput,
     ) -> Result<ModelConfig> {
-        self.store.update_model(model_hash, input).await
+        let saved = self.store.update_model(model_hash, input).await?;
+        self.notify_catalog_models_changed().await;
+        Ok(saved)
     }
 
     pub async fn test_model(
