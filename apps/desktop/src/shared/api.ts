@@ -577,4 +577,87 @@ export const api = {
   setCommitSettings: (settings: CommitSettings) => request<CommitSettingsView>("/settings/commit", { method: "PUT", body: JSON.stringify(settings) }),
   pricingSettings: () => request<TokenPricingSettings>("/settings/pricing"),
   setPricingSettings: (settings: TokenPricingSettings) => request<TokenPricingSettings>("/settings/pricing", { method: "PUT", body: JSON.stringify(settings) }),
+  protocolDrift: () => request<ProtocolDriftSnapshot>("/protocol-drift"),
+  ackProtocolDrift: (keys?: ProtocolDriftKey[]) => request<ProtocolDriftSnapshot>("/protocol-drift/ack", { method: "POST", body: JSON.stringify(keys ? { keys } : {}) }),
+  clearProtocolDrift: (keepInspect = true) => request<ProtocolDriftSnapshot>("/protocol-drift/clear", { method: "POST", body: JSON.stringify({ keep_inspect: keepInspect }) }),
+  inspectProtocolDrift: (body?: { root?: string | null; report?: InspectReport | null }, signal?: AbortSignal) => request<ProtocolDriftSnapshot>("/protocol-drift/inspect", { method: "POST", body: JSON.stringify(body ?? {}), signal }),
 };
+
+export type ProtocolDriftStatus = "ok" | "fail_open" | "inspect_drift";
+export type InspectStatus = "ok" | "drift" | "unavailable" | "error";
+export type DriftSeverity = "fail_open" | "degraded" | "inspect";
+
+export interface ProtocolDriftKey {
+  kind: string;
+  endpoint: string;
+  detail: string;
+}
+
+export interface ProtocolDriftKind extends ProtocolDriftKey {
+  count: number;
+  first_ts_ms: number;
+  last_ts_ms: number;
+  last_sample: string | null;
+  acknowledged: boolean;
+  severity: DriftSeverity;
+}
+
+export interface ProtocolDriftEvent {
+  id: string;
+  ts_ms: number;
+  kind: string;
+  endpoint: string;
+  detail: string;
+  request_id: string | null;
+  sample_b64_prefix?: string | null;
+  sniffed_model_id?: string | null;
+  severity: DriftSeverity;
+}
+
+export interface InspectClient {
+  kind: string;
+  version: string | null;
+  commit: string | null;
+  root: string;
+}
+
+export interface InspectRpcDiff {
+  missing: string[];
+  added: string[];
+  unchanged: number;
+}
+
+export interface InspectFieldChange {
+  message: string;
+  field: string;
+  repo_tag: number | null;
+  client_tag: number | null;
+  repo_type?: string | null;
+  client_type?: string | null;
+}
+
+export interface InspectFieldDiff {
+  changed: InspectFieldChange[];
+  missing: InspectFieldChange[];
+  added: InspectFieldChange[];
+}
+
+export interface InspectReport {
+  status: InspectStatus;
+  client: InspectClient | null;
+  bundles: string[];
+  compared_at_ms: number;
+  rpc: InspectRpcDiff;
+  fields: InspectFieldDiff;
+  repair_command: string | null;
+  error?: string | null;
+}
+
+export interface ProtocolDriftSnapshot {
+  status: ProtocolDriftStatus;
+  unread: boolean;
+  fail_open_count: number;
+  kinds: ProtocolDriftKind[];
+  recent: ProtocolDriftEvent[];
+  inspect: InspectReport | null;
+}

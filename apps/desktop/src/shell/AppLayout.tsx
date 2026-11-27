@@ -18,7 +18,9 @@ import { flatColorAboutIcon, flatColorAreaChartIcon, flatColorCrystalOscillatorI
 import { useMessage } from "../shared/ui/message";
 import { VirtualList } from "../shared/virtual/VirtualList";
 import { useI18n } from "../i18n/store";
+import { ProtocolDriftBanner } from "../features/drift/ProtocolDriftBanner";
 import { appStore, useAppStore } from "../shared/store/appStore";
+import { useDriftStore } from "../shared/store/driftStore";
 import { useUpdateStore } from "../shared/store/updateStore";
 import styles from "./AppLayout.module.scss";
 import { PageActionsTarget } from "./PageActions";
@@ -45,6 +47,7 @@ function loadStoredAdIds(key: string): Set<string> {
 
 export function AppLayout() {
   const { busy, cursorHarness } = useAppStore();
+  const { data: drift } = useDriftStore();
   const { availableVersion } = useUpdateStore();
   const { locale } = useI18n();
   const message = useMessage();
@@ -217,6 +220,7 @@ export function AppLayout() {
                 ? <Icon src={item.icon} size="1.3em" />
                 : <Icon icon={item.icon} size="1.3em" />}
               <span>{item.label}</span>
+              {item.path === "/" && drift?.unread && <span className={styles.menuIndicatorDot} aria-hidden="true" />}
               {item.path === "/harness/cursor" && cursorHarness && <span
                 className={styles.menuStatusTag}
                 data-taken={cursorHarness.settings_applied || undefined}
@@ -272,6 +276,9 @@ export function AppLayout() {
           </button></TooltipTrigger>}
           <div ref={setRightActionTarget} className={styles.pageActions} />
         </Card>
+      </div>
+      <div className={styles.driftBannerSlot}>
+        <ProtocolDriftBanner />
       </div>
       <PageActionsTarget.Provider value={{ left: leftActionTarget, right: rightActionTarget }}>
         <KeepAliveRouteOutlet

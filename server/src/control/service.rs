@@ -19,7 +19,10 @@ use super::ads::{
 
 use crate::{
     api::cursor::proxy::CursorProxy,
-    cursor::services::official_catalog::OfficialCatalog,
+    cursor::{
+        protocol::drift::{DriftKey, DriftSnapshot, InspectReport, ProtocolDriftTracker},
+        services::official_catalog::OfficialCatalog,
+    },
     local_app::CursorHarness,
     model::{
         ContentPart, CursorRunTraceArtifact, CursorRunTraceSummary, LlmCallRequest,
@@ -47,6 +50,7 @@ pub struct ControlService {
     app_version: String,
     model_tests: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
     catalog: OfficialCatalog,
+    drift: Arc<ProtocolDriftTracker>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -151,6 +155,7 @@ pub struct ObservabilitySettings {
 }
 
 impl ControlService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Store,
         provider: Arc<dyn Provider>,
@@ -159,6 +164,7 @@ impl ControlService {
         clients: crate::network::NetworkClients,
         app_version: String,
         catalog: OfficialCatalog,
+        drift: Arc<ProtocolDriftTracker>,
     ) -> Result<Self> {
         Ok(Self {
             cursor_harness: CursorHarness::new(store.clone())?,
@@ -170,7 +176,63 @@ impl ControlService {
             app_version,
             model_tests: Arc::new(Mutex::new(BTreeMap::new())),
             catalog,
+            drift,
         })
+    }
+
+    pub fn protocol_drift_snapshot(&self) -> DriftSnapshot {
+        self.drift.snapshot()
+    }
+
+    pub fn acknowledge_protocol_drift(&self, keys: Option<Vec<DriftKey>>) -> DriftSnapshot {
+        self.drift.acknowledge(keys);
+        self.drift.snapshot()
+    }
+
+    pub fn clear_protocol_drift(&self, keep_inspect: bool) -> DriftSnapshot {
+        self.drift.clear(keep_inspect);
+        self.drift.snapshot()
+    }
+
+    pub async fn inspect_protocol_drift(
+        &self,
+        input: super::protocol_drift::InspectRequest,
+    ) -> DriftSnapshot {
+        if let Some(report) = input.report {
+            self.drift.set_inspect(report);
+            return self.drift.snapshot();
+        }
+        let root = input
+            .root
+            .filter(|value| !value.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let inspect =
+            tokio::task::spawn_blocking(move || super::inspect::inspect_local(root.as_deref()));
+        let report = match tokio::time::timeout(std::time::Duration::from_secs(15), inspect).await {
+            Ok(Ok(report)) => report,
+            Ok(Err(error)) => InspectReport {
+                status: crate::cursor::protocol::drift::InspectStatus::Error,
+                client: None,
+                bundles: Vec::new(),
+                compared_at_ms: 0,
+                rpc: Default::default(),
+                fields: Default::default(),
+                repair_command: Some(crate::cursor::protocol::drift::mount_repair_command()),
+                error: Some(error.to_string()),
+            },
+            Err(_) => InspectReport {
+                status: crate::cursor::protocol::drift::InspectStatus::Error,
+                client: None,
+                bundles: Vec::new(),
+                compared_at_ms: 0,
+                rpc: Default::default(),
+                fields: Default::default(),
+                repair_command: Some(crate::cursor::protocol::drift::mount_repair_command()),
+                error: Some("protocol inspect timed out after 15s".into()),
+            },
+        };
+        self.drift.set_inspect(report);
+        self.drift.snapshot()
     }
 
     async fn catalog_model_identities(&self) -> std::collections::HashSet<String> {

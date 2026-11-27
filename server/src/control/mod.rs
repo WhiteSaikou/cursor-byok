@@ -2,9 +2,11 @@
 mod ads;
 mod calls;
 mod harness;
+pub(crate) mod inspect;
 mod models;
 mod overview;
 mod plugins;
+mod protocol_drift;
 mod service;
 mod settings;
 
@@ -239,6 +241,22 @@ pub fn api_router(service: ControlService) -> Router {
         .route(
             "/__byok-api__/api/harness/cursor/enabled",
             put(harness::set_enabled),
+        )
+        .route(
+            "/__byok-api__/api/protocol-drift",
+            get(protocol_drift::get).delete(protocol_drift::clear),
+        )
+        .route(
+            "/__byok-api__/api/protocol-drift/ack",
+            post(protocol_drift::ack),
+        )
+        .route(
+            "/__byok-api__/api/protocol-drift/clear",
+            post(protocol_drift::clear),
+        )
+        .route(
+            "/__byok-api__/api/protocol-drift/inspect",
+            post(protocol_drift::inspect),
         )
         .with_state(service)
         .layer(desktop_cors())

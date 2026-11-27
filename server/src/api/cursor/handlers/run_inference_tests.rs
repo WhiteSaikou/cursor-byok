@@ -11,6 +11,7 @@ use crate::{
         prompting::{PromptAssets, PromptCompiler},
         protocol::{
             connect,
+            drift::ProtocolDriftTracker,
             proto::{agent::v1 as agent, aiserver::v1 as ai, inference as pb},
         },
         services::knowledge::KnowledgeService,
@@ -647,6 +648,7 @@ fn router(store: crate::store::Store, provider: FakeProvider) -> (tempfile::Temp
             proxy,
             knowledge,
             crate::cursor::services::official_catalog::OfficialCatalog::new(),
+            Arc::new(ProtocolDriftTracker::new()),
         )
         .0,
     )
@@ -780,7 +782,12 @@ fn router_with_upstream(
     store: Store,
     provider: FakeProvider,
     upstream: String,
-) -> (tempfile::TempDir, axum::Router, Arc<InferenceService>) {
+) -> (
+    tempfile::TempDir,
+    axum::Router,
+    Arc<InferenceService>,
+    Arc<ProtocolDriftTracker>,
+) {
     let directory = tempfile::tempdir().unwrap();
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -792,13 +799,15 @@ fn router_with_upstream(
     let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
     let proxy = CursorProxy::with_upstream(clients, upstream);
     let knowledge = KnowledgeService::with_root(directory.path().join("rules")).unwrap();
+    let drift = Arc::new(ProtocolDriftTracker::new());
     let (router, inference) = super::router_with_proxy(
         registry,
         proxy,
         knowledge,
         crate::cursor::services::official_catalog::OfficialCatalog::new(),
+        drift.clone(),
     );
-    (directory, router, inference)
+    (directory, router, inference, drift)
 }
 
 async fn append_raw(router: &axum::Router, body: Vec<u8>) {
@@ -875,7 +884,7 @@ async fn fail_open_official_session_survives_prost_decode_failures() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, hits, _server) = start_mock_upstream().await;
-    let (_router_dir, router, inference) = router_with_upstream(store, provider, upstream);
+    let (_router_dir, router, inference, drift) = router_with_upstream(store, provider, upstream);
     let request_id = "fail-open-official";
     let run = pb::RunInferenceClientMessage {
         message: Some(pb::run_inference_client_message::Message::RunRequest(
@@ -937,6 +946,10 @@ async fn fail_open_official_session_survives_prost_decode_failures() {
     .await;
     assert!(hits.load(Ordering::SeqCst) >= 4);
     assert!(inference.route(request_id).is_none());
+    assert!(
+        drift.snapshot().fail_open_count >= 1,
+        "official Fail-Open must increment protocol drift"
+    );
 }
 
 #[tokio::test]
@@ -944,7 +957,7 @@ async fn fail_open_unknown_bidi_append_and_poisoned_sse_request_id() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, hits, _server) = start_mock_upstream().await;
-    let (_router_dir, router, inference) = router_with_upstream(store, provider, upstream);
+    let (_router_dir, router, inference, drift) = router_with_upstream(store, provider, upstream);
     let request_id = "fail-open-unknown";
     let payload = poison_prost(
         pb::RunInferenceClientMessage {
@@ -974,6 +987,7 @@ async fn fail_open_unknown_bidi_append_and_poisoned_sse_request_id() {
         StatusCode::OK
     );
     assert!(hits.load(Ordering::SeqCst) >= 2);
+    assert!(drift.snapshot().fail_open_count >= 1);
 }
 
 #[tokio::test]
@@ -982,7 +996,7 @@ async fn local_byok_corrupted_run_request_returns_400_without_upstream_leak() {
     let model = store.create_model(&model_input()).await.unwrap();
     let provider = FakeProvider::default();
     let (upstream, hits, _server) = start_mock_upstream().await;
-    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let (_router_dir, router, _inference, drift) = router_with_upstream(store, provider, upstream);
     let request_id = "fail-closed-local";
     let run = pb::RunInferenceClientMessage {
         message: Some(pb::run_inference_client_message::Message::RunRequest(
@@ -1003,6 +1017,11 @@ async fn local_byok_corrupted_run_request_returns_400_without_upstream_leak() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        drift.snapshot().fail_open_count,
+        0,
+        "local BYOK 400 must not record protocol drift"
+    );
 }
 
 #[tokio::test]
@@ -1010,7 +1029,7 @@ async fn upstream_bidi_strips_byok_grid_parameters() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, bodies, hits, _server) = start_mock_upstream_bodies().await;
-    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let (_router_dir, router, _inference, _drift) = router_with_upstream(store, provider, upstream);
     let request_id = "upstream-sanitize-grid";
     let body = bidi_append_bytes(
         request_id,
@@ -1048,7 +1067,7 @@ async fn upstream_bidi_keeps_official_fast_without_context() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, bodies, hits, _server) = start_mock_upstream_bodies().await;
-    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let (_router_dir, router, _inference, _drift) = router_with_upstream(store, provider, upstream);
     let request_id = "upstream-keep-fast";
     append_raw(
         &router,
@@ -1085,7 +1104,7 @@ async fn upstream_bidi_gzip_connect_strips_parameters() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, bodies, hits, _server) = start_mock_upstream_bodies().await;
-    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let (_router_dir, router, _inference, _drift) = router_with_upstream(store, provider, upstream);
     let request_id = "upstream-gzip-grid";
     let inner = bidi_append_bytes(
         request_id,

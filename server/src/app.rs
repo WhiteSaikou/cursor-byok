@@ -73,6 +73,8 @@ impl App {
         );
         let official_catalog =
             crate::cursor::services::official_catalog::OfficialCatalog::load(store.clone()).await?;
+        let drift =
+            std::sync::Arc::new(crate::cursor::protocol::drift::ProtocolDriftTracker::new());
         let control = control::ControlService::new(
             store.clone(),
             provider,
@@ -81,9 +83,11 @@ impl App {
             clients.clone(),
             config.app_version.clone(),
             official_catalog.clone(),
+            drift.clone(),
         )?;
         let harness = control.cursor_harness().clone();
-        let mut router = api::router(registry.clone(), clients, official_catalog)?.merge(byok);
+        let mut router =
+            api::router(registry.clone(), clients, official_catalog, drift)?.merge(byok);
         router = match &config.console {
             Some(ConsoleSource::Directory(directory)) => {
                 router.merge(control::web_router(control.clone(), directory))

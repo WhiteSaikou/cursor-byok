@@ -147,6 +147,19 @@
   overflow: hidden;
 }
 
+.driftBannerSlot {
+  position: absolute;
+  z-index: 12400;
+  top: var(--app-content-top);
+  left: var(--app-page-padding);
+  right: var(--app-page-padding);
+  pointer-events: none;
+
+  > * {
+    pointer-events: auto;
+  }
+}
+
 .keepAliveContainer,
 .keepAlivePage {
   width: 100%;

@@ -74,6 +74,7 @@ async fn setup() -> (
         NetworkClients::new(store.clone()),
         "0.1.0".into(),
         cursor_server::cursor::services::OfficialCatalog::new(),
+        std::sync::Arc::new(cursor_server::cursor::protocol::drift::ProtocolDriftTracker::new()),
     )
     .unwrap();
     let router = byok::router(store.clone(), plugins, shared_provider, None)

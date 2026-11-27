@@ -9,7 +9,10 @@ use prost::Message;
 
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
-    cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
+    cursor::{
+        protocol::{drift::ProtocolDriftTracker, proto::agent::v1 as agent},
+        transport::TransportRegistry,
+    },
     model::{format_token_count, parse_token_count, ModelConfig},
     plugin::PluginModelDescriptor,
     Error, Result,
@@ -250,6 +253,7 @@ pub async fn available_models(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
     Extension(catalog): Extension<super::official_catalog::OfficialCatalog>,
+    Extension(drift): Extension<std::sync::Arc<ProtocolDriftTracker>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
@@ -301,10 +305,21 @@ pub async fn available_models(
                     }
                 }
             }
-            merge_response(upstream, local)
+            merge_response(
+                upstream,
+                local,
+                Some(drift.as_ref()),
+                "/aiserver.v1.AiService/AvailableModels",
+            )
         }
         Err(error) => {
             tracing::warn!(%error, "Cursor AvailableModels upstream unavailable; using local catalog");
+            drift.record_degraded(
+                "catalog_upstream_unavailable",
+                "/aiserver.v1.AiService/AvailableModels",
+                &error,
+                None,
+            );
             Ok(local_response(local))
         }
     }
@@ -313,6 +328,7 @@ pub async fn available_models(
 pub async fn usable_models(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
+    Extension(drift): Extension<std::sync::Arc<ProtocolDriftTracker>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
@@ -334,9 +350,20 @@ pub async fn usable_models(
     }
     .encode_to_vec();
     match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => merge_response(upstream, local),
+        Ok(upstream) => merge_response(
+            upstream,
+            local,
+            Some(drift.as_ref()),
+            "/aiserver.v1.AiService/GetUsableModels",
+        ),
         Err(error) => {
             tracing::warn!(%error, "Cursor GetUsableModels upstream unavailable; using local catalog");
+            drift.record_degraded(
+                "catalog_upstream_unavailable",
+                "/aiserver.v1.AiService/GetUsableModels",
+                &error,
+                None,
+            );
             Ok(local_response(local))
         }
     }
@@ -430,9 +457,22 @@ fn default_model_nudge_response(
     }
 }
 
-fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<Response<Body>> {
+fn merge_response(
+    upstream: proxy::BufferedResponse,
+    extra: Vec<u8>,
+    drift: Option<&ProtocolDriftTracker>,
+    endpoint: &str,
+) -> Result<Response<Body>> {
     if !upstream.status.is_success() {
         tracing::warn!(status = %upstream.status, "Cursor model catalog upstream rejected request; using local catalog");
+        if let Some(tracker) = drift {
+            tracker.record_degraded(
+                "catalog_upstream_rejected",
+                endpoint,
+                &upstream.status,
+                None,
+            );
+        }
         return Ok(local_response(extra));
     }
     let (framed, payload) = match unary_payload(&upstream.body) {
@@ -442,6 +482,9 @@ fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<R
                 %error,
                 "Cursor model catalog frame unsupported for BYOK merge; failing open with upstream response"
             );
+            if let Some(tracker) = drift {
+                tracker.record_fail_open("catalog_frame_unsupported", endpoint, &error, None);
+            }
             return Ok(upstream.into_response());
         }
     };
@@ -939,7 +982,13 @@ mod tests {
             body: gzip_connect_body(&upstream_payload),
         };
         let local = b"byok-tail".to_vec();
-        let response = merge_response(upstream, local).unwrap();
+        let response = merge_response(
+            upstream,
+            local,
+            None,
+            "/aiserver.v1.AiService/AvailableModels",
+        )
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -957,11 +1006,24 @@ mod tests {
             headers: Default::default(),
             body: upstream_body.clone(),
         };
-        let response = merge_response(upstream, vec![9, 8, 7]).unwrap();
+        let tracker = crate::cursor::protocol::drift::ProtocolDriftTracker::new();
+        let response = merge_response(
+            upstream,
+            vec![9, 8, 7],
+            Some(&tracker),
+            "/aiserver.v1.AiService/AvailableModels",
+        )
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         assert_eq!(body, upstream_body);
+        let snapshot = tracker.snapshot();
+        assert!(snapshot.fail_open_count >= 1);
+        assert!(snapshot
+            .kinds
+            .iter()
+            .any(|kind| kind.kind == "catalog_frame_unsupported"));
     }
 }

@@ -7,14 +7,14 @@ use super::upstream_wire::{
     contains_run_ready_field, patch_run_inference_server_message, ServerPatch,
 };
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use axum::http::HeaderMap;
 
 use crate::{
     api::cursor::proxy::CursorProxy,
     cursor::{
-        protocol::{connect, proto::inference as pb},
+        protocol::{connect, drift::ProtocolDriftTracker, proto::inference as pb},
         services::official_catalog::{self, is_unknown_model_error, OfficialCatalog, TokenKey},
     },
     Result,
@@ -29,6 +29,7 @@ pub struct UpstreamRewrite {
     proxy: Option<CursorProxy>,
     byok_hashes: HashSet<String>,
     ready_rewritten: bool,
+    drift: Option<Arc<ProtocolDriftTracker>>,
 }
 
 impl UpstreamRewrite {
@@ -49,6 +50,23 @@ impl UpstreamRewrite {
             proxy,
             byok_hashes,
             ready_rewritten: false,
+            drift: None,
+        }
+    }
+
+    pub fn with_drift_tracker(mut self, tracker: Arc<ProtocolDriftTracker>) -> Self {
+        self.drift = Some(tracker);
+        self
+    }
+
+    fn record_fail_open(&self, kind: &'static str, error: &impl std::fmt::Display) {
+        if let Some(tracker) = &self.drift {
+            tracker.record_fail_open(
+                kind,
+                "/aiserver.v1.InferenceService/RunInferenceSSE",
+                error,
+                None,
+            );
         }
     }
 
@@ -74,6 +92,7 @@ impl UpstreamRewrite {
                 Ok(value) => value,
                 Err(error) => {
                     warn!(%error, "upstream_sse: decompress failed, forwarding frame unchanged");
+                    self.record_fail_open("sse_decompress_failed", &error);
                     out.push(envelope);
                     continue;
                 }
@@ -101,6 +120,7 @@ impl UpstreamRewrite {
                                 %error,
                                 "upstream_sse: RunReady recompress failed, forwarding frame unchanged"
                             );
+                            self.record_fail_open("sse_recompress_failed", &error);
                             out.push(envelope);
                             self.ready_rewritten = true;
                         }
@@ -112,6 +132,7 @@ impl UpstreamRewrite {
                             %error,
                             "upstream_sse: RunReady wire patch failed, forwarding frame unchanged"
                         );
+                        self.record_fail_open("sse_run_ready_patch_failed", &error);
                         out.push(envelope);
                         self.ready_rewritten = true;
                     } else {
@@ -119,6 +140,7 @@ impl UpstreamRewrite {
                             %error,
                             "upstream_sse: protobuf wire scan failed on non-RunReady frame, forwarding unchanged"
                         );
+                        self.record_fail_open("sse_wire_scan_failed", &error);
                         out.push(envelope);
                     }
                 }
@@ -907,13 +929,43 @@ mod tests {
             valid: true,
             ..Default::default()
         }];
-        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32]);
+        let tracker =
+            std::sync::Arc::new(crate::cursor::protocol::drift::ProtocolDriftTracker::new());
+        let mut rewrite = open_rewrite(byok, OfficialCatalog::new(), [0u8; 32])
+            .with_drift_tracker(tracker.clone());
         let out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0], frame,
             "patch failure must forward original envelope"
         );
+        let snapshot = tracker.snapshot();
+        assert!(snapshot.fail_open_count >= 1);
+        assert!(snapshot
+            .kinds
+            .iter()
+            .any(|kind| kind.kind == "sse_run_ready_patch_failed"));
+    }
+
+    #[test]
+    fn records_decompress_fail_open_and_forwards_envelope() {
+        let mut frame = bytes::BytesMut::with_capacity(8);
+        frame.put_u8(connect::COMPRESSION_FLAG);
+        frame.put_u32(3);
+        frame.extend_from_slice(&[0xff, 0xff, 0xff]);
+        let tracker =
+            std::sync::Arc::new(crate::cursor::protocol::drift::ProtocolDriftTracker::new());
+        let mut rewrite = open_rewrite(Vec::new(), OfficialCatalog::new(), [0u8; 32])
+            .with_drift_tracker(tracker.clone());
+        let frame = frame.freeze();
+        let out = rewrite.ingest(frame.clone()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], frame);
+        assert!(tracker
+            .snapshot()
+            .kinds
+            .iter()
+            .any(|kind| kind.kind == "sse_decompress_failed"));
     }
 
     #[tokio::test]

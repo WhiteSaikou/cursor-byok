@@ -1,6 +1,7 @@
 //! Exposes Cursor wire protocol primitives outside the Tool protocol.
 
 pub mod connect;
+pub mod drift;
 pub mod events;
 pub mod json;
 pub mod json_stream;

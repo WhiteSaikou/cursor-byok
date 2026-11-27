@@ -6,3 +6,4 @@ pub mod proxy;
 mod run_sse;
 
 pub use handlers::router;
+pub(crate) use handlers::router_with_drift;

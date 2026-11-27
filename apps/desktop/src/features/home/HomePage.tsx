@@ -11,6 +11,7 @@ import { appStore, useAppStore } from "../../shared/store/appStore";
 import { formatTimeInput, parseTimeInput } from "../../shared/utils/parseTimeInput";
 import { modelProviderName } from "../../shared/utils/modelProvider";
 import { claudeIcon, flatColorOrganizationIcon, openAiIcon } from "../../shared/ui/icons";
+import { ProtocolDriftCard } from "../drift/ProtocolDriftCard";
 import { useI18n } from "../../i18n/store";
 
 type TimeRange = { startMs: number; endMs: number };
@@ -158,6 +159,11 @@ export function HomePage() {
     )),
   ];
   const sections: VirtualPageSection[] = [
+    {
+      key: "protocol-health",
+      estimatedHeight: 220,
+      content: <ProtocolDriftCard />,
+    },
     {
       key: "daily-token-usage",
       estimatedHeight: 240,

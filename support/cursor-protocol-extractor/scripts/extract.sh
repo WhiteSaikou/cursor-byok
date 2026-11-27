@@ -11,6 +11,9 @@ OUTPUT_DEFAULT="$REPOSITORY_DIR/protocols/cursor"
 
 INPUT_ROOT="${1:-$INPUT_DEFAULT}"
 OUTPUT_DIR="${2:-$OUTPUT_DEFAULT}"
+if [[ $# -lt 1 && ! -e "$INPUT_ROOT" && -d "$HOME/.cursor-server" ]]; then
+  INPUT_ROOT="$HOME/.cursor-server"
+fi
 
 canonicalize_path() {
   local path="$1"

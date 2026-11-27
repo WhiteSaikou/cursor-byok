@@ -1,0 +1,92 @@
+@use "../../styles/typography" as type;
+
+.banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  color: var(--vscode-inputValidation-errorForeground, var(--vscode-errorForeground, #f48771));
+  background: color-mix(in srgb, var(--vscode-inputValidation-errorBackground, #5a1d1d) 82%, transparent);
+  border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
+  border-radius: 8px;
+  font-size: type.$font-size-xs;
+}
+
+.bannerBody {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bannerActions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.cardBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  font-size: type.$font-size-xs;
+}
+
+.healthy {
+  color: var(--vscode-testing-iconPassed, #73c991);
+}
+
+.meta,
+.repair,
+.command {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.command {
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  background: var(--vscode-input-background);
+  border-radius: 6px;
+  font-family: var(--oa-code-font);
+  font-size: type.$font-size-xs;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: type.$font-size-xs;
+
+  th,
+  td {
+    padding: 6px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--vscode-sideBar-border);
+    overflow-wrap: anywhere;
+  }
+
+  th {
+    color: var(--vscode-descriptionForeground);
+    font-weight: 600;
+  }
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.drawerSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.drawerSection h3 {
+  margin: 0;
+  font-size: type.$font-size-base;
+  font-weight: 630;
+}

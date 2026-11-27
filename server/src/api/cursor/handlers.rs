@@ -25,6 +25,7 @@ use crate::{
         },
         protocol::{
             connect,
+            drift::ProtocolDriftTracker,
             proto::{agent::v1 as agent, aiserver::v1 as ai, inference},
         },
         services::{
@@ -44,9 +45,23 @@ pub fn router(
     clients: crate::network::NetworkClients,
     official_catalog: OfficialCatalog,
 ) -> Result<Router> {
+    router_with_drift(
+        registry,
+        clients,
+        official_catalog,
+        Arc::new(ProtocolDriftTracker::new()),
+    )
+}
+
+pub(crate) fn router_with_drift(
+    registry: TransportRegistry,
+    clients: crate::network::NetworkClients,
+    official_catalog: OfficialCatalog,
+    drift: Arc<ProtocolDriftTracker>,
+) -> Result<Router> {
     let proxy = CursorProxy::cursor(clients);
     let knowledge = knowledge::KnowledgeService::managed()?;
-    Ok(router_with_proxy(registry, proxy, knowledge, official_catalog).0)
+    Ok(router_with_proxy(registry, proxy, knowledge, official_catalog, drift).0)
 }
 
 fn router_with_proxy(
@@ -54,6 +69,7 @@ fn router_with_proxy(
     proxy: CursorProxy,
     knowledge_service: knowledge::KnowledgeService,
     official_catalog: OfficialCatalog,
+    drift: Arc<ProtocolDriftTracker>,
 ) -> (Router, Arc<InferenceService>) {
     let web_cache = registry.web_cache().router();
     let free_entitlements = FreeEntitlementCache::default();
@@ -184,6 +200,7 @@ fn router_with_proxy(
         .layer(Extension(free_entitlements))
         .layer(Extension(inference_service.clone()))
         .layer(Extension(official_catalog))
+        .layer(Extension(drift))
         .with_state(registry)
         .merge(web_cache);
     (router, Arc::new(inference_service))
@@ -231,6 +248,7 @@ async fn fail_open_upstream(
 async fn run_sse_handler(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
+    Extension(drift): Extension<Arc<ProtocolDriftTracker>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
@@ -241,6 +259,14 @@ async fn run_sse_handler(
                 && !crate::local_app::request_uses_local_cursor_token(&parts.headers) =>
         {
             tracing::warn!(%error, "RunSSE request_id decode failed; failing open to Cursor upstream");
+            drift.record_fail_open_sample(
+                "sse_request_id_decode",
+                "/agent.v1.AgentService/RunSSE",
+                &error,
+                None,
+                Some(&body),
+                None,
+            );
             return proxy::forward(
                 Extension(proxy),
                 Request::from_parts(parts, Body::from(body)),
@@ -276,6 +302,7 @@ async fn run_inference_sse_handler(
     State(registry): State<TransportRegistry>,
     Extension(inference_service): Extension<InferenceService>,
     Extension(proxy): Extension<CursorProxy>,
+    Extension(drift): Extension<Arc<ProtocolDriftTracker>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
@@ -286,6 +313,14 @@ async fn run_inference_sse_handler(
                 && !crate::local_app::request_uses_local_cursor_token(&parts.headers) =>
         {
             tracing::warn!(%error, "RunInferenceSSE request_id decode failed; failing open to Cursor upstream");
+            drift.record_fail_open_sample(
+                "sse_request_id_decode",
+                "/aiserver.v1.InferenceService/RunInferenceSSE",
+                &error,
+                None,
+                Some(&body),
+                None,
+            );
             return proxy::forward(
                 Extension(proxy),
                 Request::from_parts(parts, Body::from(body)),
@@ -328,7 +363,10 @@ async fn run_inference_sse_handler(
                 upstream_headers,
                 Some(proxy.clone()),
                 byok_hashes,
-            );
+            )
+            .with_drift_tracker(drift.clone());
+            let stream_request_id = request_id.clone();
+            let stream_drift = drift.clone();
             let stream = async_stream::stream! {
                 let mut upstream = upstream.into_body().into_data_stream();
                 while let Some(chunk) = upstream.next().await {
@@ -342,6 +380,14 @@ async fn run_inference_sse_handler(
                                 }
                                 Err(error) => {
                                     tracing::warn!(%error, "upstream RunInference rewrite failed");
+                                    stream_drift.record_fail_open_sample(
+                                        "upstream_rewrite_failed",
+                                        "/aiserver.v1.InferenceService/RunInferenceSSE",
+                                        &error,
+                                        Some(&stream_request_id),
+                                        Some(&bytes),
+                                        None,
+                                    );
                                     yield Ok(bytes);
                                 }
                             }
@@ -412,7 +458,10 @@ struct ParsedBidiEnvelope {
 
 enum EnvelopeParse {
     Parsed(ParsedBidiEnvelope),
-    FailOpenUpstream(crate::Error),
+    FailOpenUpstream {
+        kind: &'static str,
+        error: crate::Error,
+    },
 }
 
 fn parse_bidi_envelope(body: &[u8], can_fail_open: bool) -> Result<EnvelopeParse> {
@@ -430,9 +479,12 @@ fn parse_bidi_envelope(body: &[u8], can_fail_open: bool) -> Result<EnvelopeParse
                     && request.data_binary.is_empty()
                     && request.append_seqno == 0
                 {
-                    return Ok(EnvelopeParse::FailOpenUpstream(crate::Error::Protocol(
-                        "BidiAppend request_id missing on unrecognized envelope".into(),
-                    )));
+                    return Ok(EnvelopeParse::FailOpenUpstream {
+                        kind: "bidi_missing_request_id",
+                        error: crate::Error::Protocol(
+                            "BidiAppend request_id missing on unrecognized envelope".into(),
+                        ),
+                    });
                 }
                 return Err(crate::Error::Protocol(
                     "BidiAppend request_id is required".into(),
@@ -469,7 +521,10 @@ fn parse_bidi_envelope(body: &[u8], can_fail_open: bool) -> Result<EnvelopeParse
                 }));
             }
             if can_fail_open && !body.is_empty() {
-                Ok(EnvelopeParse::FailOpenUpstream(error))
+                Ok(EnvelopeParse::FailOpenUpstream {
+                    kind: "bidi_outer_decode",
+                    error,
+                })
             } else {
                 Err(error)
             }
@@ -495,6 +550,7 @@ async fn bidi_handler(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
     Extension(inference_service): Extension<InferenceService>,
+    Extension(drift): Extension<Arc<ProtocolDriftTracker>>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
@@ -505,8 +561,16 @@ async fn bidi_handler(
         payload,
     } = match parse_bidi_envelope(&body, can_fail_open)? {
         EnvelopeParse::Parsed(parsed) => parsed,
-        EnvelopeParse::FailOpenUpstream(error) => {
+        EnvelopeParse::FailOpenUpstream { kind, error } => {
             tracing::warn!(%error, "BidiAppend outer decode failed; failing open to Cursor upstream");
+            drift.record_fail_open_sample(
+                kind,
+                "/aiserver.v1.BidiService/BidiAppend",
+                &error,
+                None,
+                Some(&body),
+                None,
+            );
             return proxy::forward(
                 Extension(proxy),
                 Request::from_parts(parts, Body::from(body)),
@@ -791,6 +855,14 @@ async fn bidi_handler(
                 model_id = %sniffed.model_id,
                 "client RunRequest prost decode failed; TLV sniffer failing open to Cursor upstream"
             );
+            drift.record_fail_open_sample(
+                "run_request_prost_decode",
+                "/aiserver.v1.BidiService/BidiAppend",
+                &"TLV sniffer failing open",
+                Some(&request_id),
+                Some(&payload),
+                Some(&sniffed.model_id),
+            );
             fail_open_upstream(&inference_service, &registry, &request_id).await;
             let upstream_body = maybe_sanitize_upstream_bidi_body(body);
             return proxy::forward(
@@ -807,6 +879,14 @@ async fn bidi_handler(
             request_id,
             payload_len = payload.len(),
             "unrecognized or non-start BidiAppend on new request_id; failing open to Cursor upstream"
+        );
+        drift.record_fail_open_sample(
+            "unrecognized_bidi_append",
+            "/aiserver.v1.BidiService/BidiAppend",
+            &"unrecognized or non-start BidiAppend on new request_id",
+            Some(&request_id),
+            Some(&payload),
+            None,
         );
         fail_open_upstream(&inference_service, &registry, &request_id).await;
         let upstream_body = maybe_sanitize_upstream_bidi_body(body);
